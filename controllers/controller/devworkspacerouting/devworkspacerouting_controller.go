@@ -1,5 +1,4 @@
-//
-// Copyright (c) 2019-2025 Red Hat, Inc.
+// Copyright (c) 2019-2026 Red Hat, Inc.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -21,27 +20,31 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/devfile/devworkspace-operator/controllers/controller/devworkspacerouting/solvers"
-	maputils "github.com/devfile/devworkspace-operator/internal/map"
-	"github.com/devfile/devworkspace-operator/pkg/config"
-	"github.com/devfile/devworkspace-operator/pkg/constants"
-	"github.com/devfile/devworkspace-operator/pkg/infrastructure"
-	"github.com/devfile/devworkspace-operator/pkg/provision/sync"
-
+	dwv2 "github.com/devfile/api/v2/pkg/apis/workspaces/v1alpha2"
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	routeV1 "github.com/openshift/api/route/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	controllerv1alpha1 "github.com/devfile/devworkspace-operator/apis/controller/v1alpha1"
+	"github.com/devfile/devworkspace-operator/controllers/controller/devworkspacerouting/solvers"
+	maputils "github.com/devfile/devworkspace-operator/internal/map"
+	"github.com/devfile/devworkspace-operator/pkg/config"
+	"github.com/devfile/devworkspace-operator/pkg/constants"
+	"github.com/devfile/devworkspace-operator/pkg/infrastructure"
+	"github.com/devfile/devworkspace-operator/pkg/provision/sync"
 )
 
 var (
@@ -53,8 +56,9 @@ const devWorkspaceRoutingFinalizer = "devworkspacerouting.controller.devfile.io"
 // DevWorkspaceRoutingReconciler reconciles a DevWorkspaceRouting object
 type DevWorkspaceRoutingReconciler struct {
 	client.Client
-	Log    logr.Logger
-	Scheme *runtime.Scheme
+	NonCachingClient client.Client
+	Log              logr.Logger
+	Scheme           *runtime.Scheme
 	// SolverGetter will be used to get solvers for a particular devWorkspaceRouting
 	SolverGetter solvers.RoutingSolverGetter
 	// Enable additional debug logging
@@ -68,6 +72,7 @@ type DevWorkspaceRoutingReconciler struct {
 // +kubebuilder:rbac:groups=route.openshift.io,resources=routes,verbs=*
 // +kubebuidler:rbac:groups=route.openshift.io,resources=routes/status,verbs=get,list,watch
 // +kubebuilder:rbac:groups=route.openshift.io,resources=routes/custom-host,verbs=create
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 
 func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	reqLogger := r.Log.WithValues("Request.Namespace", req.Namespace, "Request.Name", req.Name)
@@ -90,15 +95,21 @@ func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.
 	reqLogger.Info("Reconciling DevWorkspaceRouting")
 
 	if instance.Spec.RoutingClass == "" {
-		return reconcile.Result{}, r.markRoutingFailed(instance, "DevWorkspaceRouting requires field routingClass to be set")
+		return reconcile.Result{}, r.markRoutingFailed(ctx, instance, "DevWorkspaceRouting requires field routingClass to be set")
 	}
 
-	solver, err := r.SolverGetter.GetSolver(r.Client, instance.Spec.RoutingClass)
+	// Solvers need fresh Service ownership data, including Services excluded from the cache.
+	if r.NonCachingClient == nil {
+		return reconcile.Result{}, fmt.Errorf("non-caching client is not configured")
+	}
+	solverAPI := r.NonCachingClient
+	solver, err := r.SolverGetter.GetSolver(solverAPI, instance.Spec.RoutingClass)
 	if err != nil {
 		if errors.Is(err, solvers.RoutingNotSupported) {
+			reqLogger.Info("Routing class not supported by this controller, skipping reconciliation", "routingClass", instance.Spec.RoutingClass)
 			return reconcile.Result{}, nil
 		}
-		return reconcile.Result{}, r.markRoutingFailed(instance, fmt.Sprintf("Invalid routingClass for DevWorkspace: %s", err))
+		return reconcile.Result{}, r.markRoutingFailed(ctx, instance, fmt.Sprintf("Invalid routingClass for DevWorkspace: %s", err))
 	}
 
 	// Check if the DevWorkspaceRouting instance is marked to be deleted, which is
@@ -109,14 +120,22 @@ func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.
 	}
 
 	if instance.Annotations != nil && instance.Annotations[constants.DevWorkspaceStartedStatusAnnotation] == "false" {
-		if err := r.setStatusStopped(instance); err != nil {
+		if err := r.setStatusStopped(ctx, instance); err != nil {
 			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
 	}
 
+	// Generated by Codex
 	if instance.Status.Phase == controllerv1alpha1.RoutingFailed {
-		return reconcile.Result{}, nil
+		if instance.Status.ObservedGeneration == instance.Generation {
+			return reconcile.Result{}, nil
+		}
+		instance.Status.PodAdditions = nil
+		instance.Status.ExposedEndpoints = nil
+		if err := r.reconcileStatus(ctx, instance, nil, nil, false, "Retrying routing after spec change"); err != nil {
+			return reconcile.Result{}, err
+		}
 	}
 
 	// Add finalizer for this CR if not already present
@@ -125,13 +144,15 @@ func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.
 	}
 
 	workspaceMeta := solvers.DevWorkspaceMetadata{
-		DevWorkspaceId: instance.Spec.DevWorkspaceId,
-		Namespace:      instance.Namespace,
-		PodSelector:    instance.Spec.PodSelector,
+		DevWorkspaceId:         instance.Spec.DevWorkspaceId,
+		DevWorkspaceName:       workspaceName(instance),
+		DevWorkspaceRoutingUID: instance.UID,
+		Namespace:              instance.Namespace,
+		PodSelector:            instance.Spec.PodSelector,
 	}
 
 	restrictedAccess, setRestrictedAccess := instance.Annotations[constants.DevWorkspaceRestrictedAccessAnnotation]
-	routingObjects, err := solver.GetSpecObjects(instance, workspaceMeta)
+	routingObjects, err := solver.GetSpecObjects(ctx, instance, workspaceMeta)
 	if err != nil {
 		var notReady *solvers.RoutingNotReady
 		if errors.As(err, &notReady) {
@@ -140,13 +161,25 @@ func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.
 				duration = 1 * time.Second
 			}
 			reqLogger.Info("controller not ready for devworkspace routing. Retrying", "DelayMs", duration.Milliseconds())
-			return reconcile.Result{RequeueAfter: duration}, r.reconcileStatus(instance, nil, nil, false, "Waiting for DevWorkspaceRouting controller to be ready")
+			return reconcile.Result{RequeueAfter: duration}, r.reconcileStatus(ctx, instance, nil, nil, false, "Waiting for DevWorkspaceRouting controller to be ready")
 		}
 
 		var invalid *solvers.RoutingInvalid
 		if errors.As(err, &invalid) {
 			reqLogger.Error(invalid, "routing controller considers routing invalid")
-			return reconcile.Result{}, r.markRoutingFailed(instance, fmt.Sprintf("Unable to provision networking for DevWorkspace: %s", invalid))
+			return reconcile.Result{}, r.markRoutingFailed(ctx, instance, fmt.Sprintf("Unable to provision networking for DevWorkspace: %s", invalid))
+		}
+
+		var conflict *solvers.ServiceConflictError
+		if errors.As(err, &conflict) {
+			reqLogger.Error(conflict, "Routing controller detected a service conflict", "endpointName", conflict.EndpointName, "workspaceName", conflict.WorkspaceName)
+			return reconcile.Result{}, r.markRoutingFailed(ctx, instance, fmt.Sprintf("Unable to provision networking for DevWorkspace: %s", conflict))
+		}
+
+		var duplicate *solvers.DuplicateEndpointError
+		if errors.As(err, &duplicate) {
+			reqLogger.Error(duplicate, "Routing controller detected a duplicate endpoint name", "endpointName", duplicate.EndpointName)
+			return reconcile.Result{}, r.markRoutingFailed(ctx, instance, fmt.Sprintf("Unable to provision networking for DevWorkspace: %s", duplicate))
 		}
 
 		// generic error, just fail the reconciliation
@@ -183,18 +216,49 @@ func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.
 			routes[idx].Annotations = maputils.Append(routes[idx].Annotations, constants.DevWorkspaceRestrictedAccessAnnotation, restrictedAccess)
 		}
 	}
+	httpRoutes := routingObjects.HTTPRoutes
+	for idx := range httpRoutes {
+		err := controllerutil.SetControllerReference(instance, &httpRoutes[idx], r.Scheme)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if setRestrictedAccess {
+			httpRoutes[idx].Annotations = maputils.Append(httpRoutes[idx].Annotations, constants.DevWorkspaceRestrictedAccessAnnotation, restrictedAccess)
+		}
+	}
 
-	servicesInSync, clusterServices, err := r.syncServices(instance, services)
+	servicesInSync, clusterServices, err := r.syncServices(ctx, instance, services)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return reconcile.Result{}, err
+		}
 		failError := &sync.UnrecoverableSyncError{}
 		if errors.As(err, &failError) {
-			return reconcile.Result{}, r.markRoutingFailed(instance, err.Error())
+			return reconcile.Result{}, r.markRoutingFailed(ctx, instance, err.Error())
 		}
 		reqLogger.Error(err, "Error syncing services")
-		return reconcile.Result{Requeue: true}, r.reconcileStatus(instance, nil, nil, false, "Preparing services")
+		return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing services")
 	} else if !servicesInSync {
 		reqLogger.Info("Services not in sync")
-		return reconcile.Result{Requeue: true}, r.reconcileStatus(instance, nil, nil, false, "Preparing services")
+		return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing services")
+	}
+
+	// Generated by Codex.
+	if clusterSolver, builtin := solver.(*solvers.ClusterSolver); builtin && clusterSolver.TLS {
+		if err := r.validateServingCertificates(ctx, clusterServices); err != nil {
+			instance.Status.PodAdditions = nil
+			instance.Status.ExposedEndpoints = nil
+			var invalid *solvers.RoutingInvalid
+			if errors.As(err, &invalid) {
+				return reconcile.Result{}, r.markRoutingFailed(ctx, instance, fmt.Sprintf("Unable to provision networking for DevWorkspace: %s", invalid))
+			}
+			statusErr := r.reconcileStatus(ctx, instance, nil, nil, false, "Waiting for serving certificates")
+			var notReady *solvers.RoutingNotReady
+			if errors.As(err, &notReady) {
+				return reconcile.Result{RequeueAfter: notReady.Retry}, statusErr
+			}
+			return reconcile.Result{}, errors.Join(err, statusErr)
+		}
 	}
 
 	clusterRoutingObj := solvers.RoutingObjects{
@@ -206,13 +270,13 @@ func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.
 		if err != nil {
 			failError := &sync.UnrecoverableSyncError{}
 			if errors.As(err, &failError) {
-				return reconcile.Result{}, r.markRoutingFailed(instance, err.Error())
+				return reconcile.Result{}, r.markRoutingFailed(ctx, instance, err.Error())
 			}
 			reqLogger.Error(err, "Error syncing routes")
-			return reconcile.Result{Requeue: true}, r.reconcileStatus(instance, nil, nil, false, "Preparing routes")
+			return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing routes")
 		} else if !routesInSync {
 			reqLogger.Info("Routes not in sync")
-			return reconcile.Result{Requeue: true}, r.reconcileStatus(instance, nil, nil, false, "Preparing routes")
+			return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing routes")
 		}
 		clusterRoutingObj.Routes = clusterRoutes
 	} else {
@@ -220,24 +284,58 @@ func (r *DevWorkspaceRoutingReconciler) Reconcile(ctx context.Context, req ctrl.
 		if err != nil {
 			failError := &sync.UnrecoverableSyncError{}
 			if errors.As(err, &failError) {
-				return reconcile.Result{}, r.markRoutingFailed(instance, err.Error())
+				return reconcile.Result{}, r.markRoutingFailed(ctx, instance, err.Error())
 			}
 			reqLogger.Error(err, "Error syncing ingresses")
-			return reconcile.Result{Requeue: true}, r.reconcileStatus(instance, nil, nil, false, "Preparing ingresses")
+			return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing ingresses")
 		} else if !ingressesInSync {
 			reqLogger.Info("Ingresses not in sync")
-			return reconcile.Result{Requeue: true}, r.reconcileStatus(instance, nil, nil, false, "Preparing ingresses")
+			return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing ingresses")
 		}
 		clusterRoutingObj.Ingresses = clusterIngresses
+	}
+
+	// Sync HTTPRoutes (always, so stale HTTPRoutes get cleaned up even when 0 are desired),
+	// but only when the Gateway API is installed on the cluster. Without the HTTPRoute CRD,
+	// listing HTTPRoutes fails, and since no HTTPRoutes can exist there is nothing to sync.
+	// This gate mirrors the Owns(&gwapiv1.HTTPRoute{}) watch registration in SetupWithManager.
+	if infrastructure.IsGatewayAPIInstalled() {
+		httpRoutesInSync, clusterHTTPRoutes, err := r.syncHTTPRoutes(ctx, instance, httpRoutes)
+		if err != nil {
+			failError := &sync.UnrecoverableSyncError{}
+			if errors.As(err, &failError) {
+				return reconcile.Result{}, r.markRoutingFailed(ctx, instance, err.Error())
+			}
+			reqLogger.Error(err, "Error syncing HTTPRoutes")
+			return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing HTTPRoutes")
+		} else if !httpRoutesInSync {
+			reqLogger.Info("HTTPRoutes not in sync")
+			return reconcile.Result{Requeue: true}, r.reconcileStatus(ctx, instance, nil, nil, false, "Preparing HTTPRoutes")
+		}
+		clusterRoutingObj.HTTPRoutes = clusterHTTPRoutes
 	}
 
 	exposedEndpoints, endpointsAreReady, err := solver.GetExposedEndpoints(instance.Spec.Endpoints, clusterRoutingObj)
 	if err != nil {
 		reqLogger.Error(err, "Could not get exposed endpoints for devworkspace")
-		return reconcile.Result{}, r.markRoutingFailed(instance, fmt.Sprintf("Could not get exposed endpoints for DevWorkspace: %s", err))
+		return reconcile.Result{}, r.markRoutingFailed(ctx, instance, fmt.Sprintf("Could not get exposed endpoints for DevWorkspace: %s", err))
 	}
 
-	return reconcile.Result{}, r.reconcileStatus(instance, &routingObjects, exposedEndpoints, endpointsAreReady, "")
+	if !endpointsAreReady {
+		reqLogger.Info("Endpoints not ready")
+		return reconcile.Result{}, r.reconcileStatus(ctx, instance, nil, nil, false, "Waiting for endpoints to be ready")
+	}
+
+	return reconcile.Result{}, r.reconcileStatus(ctx, instance, &routingObjects, exposedEndpoints, endpointsAreReady, "")
+}
+
+// Generated by Codex.
+func workspaceName(routing *controllerv1alpha1.DevWorkspaceRouting) string {
+	owner := metav1.GetControllerOf(routing)
+	if owner == nil || owner.Kind != "DevWorkspace" || schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind).Group != dwv2.SchemeGroupVersion.Group {
+		return ""
+	}
+	return owner.Name
 }
 
 // setFinalizer ensures a finalizer is set on a devWorkspaceRouting instance; no-op if finalizer is already present.
@@ -277,13 +375,20 @@ func (r *DevWorkspaceRoutingReconciler) finalize(solver solvers.RoutingSolver, i
 	return nil
 }
 
-func (r *DevWorkspaceRoutingReconciler) markRoutingFailed(instance *controllerv1alpha1.DevWorkspaceRouting, message string) error {
+// Generated by Codex
+func (r *DevWorkspaceRoutingReconciler) markRoutingFailed(ctx context.Context, instance *controllerv1alpha1.DevWorkspaceRouting, message string) error {
+	if instance.Status.Phase == controllerv1alpha1.RoutingFailed &&
+		instance.Status.Message == message && instance.Status.ObservedGeneration == instance.Generation {
+		return nil
+	}
 	instance.Status.Message = message
 	instance.Status.Phase = controllerv1alpha1.RoutingFailed
-	return r.Status().Update(context.TODO(), instance)
+	instance.Status.ObservedGeneration = instance.Generation
+	return r.Status().Update(ctx, instance)
 }
 
 func (r *DevWorkspaceRoutingReconciler) reconcileStatus(
+	ctx context.Context,
 	instance *controllerv1alpha1.DevWorkspaceRouting,
 	routingObjects *solvers.RoutingObjects,
 	exposedEndpoints map[string]controllerv1alpha1.ExposedEndpointList,
@@ -293,9 +398,11 @@ func (r *DevWorkspaceRoutingReconciler) reconcileStatus(
 	if !endpointsReady {
 		instance.Status.Phase = controllerv1alpha1.RoutingPreparing
 		instance.Status.Message = message
-		return r.Status().Update(context.TODO(), instance)
+		instance.Status.ObservedGeneration = instance.Generation
+		return r.Status().Update(ctx, instance)
 	}
 	if instance.Status.Phase == controllerv1alpha1.RoutingReady &&
+		instance.Status.ObservedGeneration == instance.Generation &&
 		cmp.Equal(instance.Status.PodAdditions, routingObjects.PodAdditions) &&
 		cmp.Equal(instance.Status.ExposedEndpoints, exposedEndpoints) {
 		return nil
@@ -304,15 +411,17 @@ func (r *DevWorkspaceRoutingReconciler) reconcileStatus(
 	instance.Status.Message = "DevWorkspaceRouting prepared"
 	instance.Status.PodAdditions = routingObjects.PodAdditions
 	instance.Status.ExposedEndpoints = exposedEndpoints
-	return r.Status().Update(context.TODO(), instance)
+	instance.Status.ObservedGeneration = instance.Generation
+	return r.Status().Update(ctx, instance)
 }
 
-func (r *DevWorkspaceRoutingReconciler) setStatusStopped(instance *controllerv1alpha1.DevWorkspaceRouting) error {
+func (r *DevWorkspaceRoutingReconciler) setStatusStopped(ctx context.Context, instance *controllerv1alpha1.DevWorkspaceRouting) error {
 	instance.Status.Phase = controllerv1alpha1.RoutingStopped
 	instance.Status.Message = "DevWorkspace is not started"
 	instance.Status.PodAdditions = nil
 	instance.Status.ExposedEndpoints = nil
-	return r.Status().Update(context.TODO(), instance)
+	instance.Status.ObservedGeneration = instance.Generation
+	return r.Status().Update(ctx, instance)
 }
 
 func contains(list []string, s string) bool {
@@ -334,18 +443,32 @@ func remove(list []string, s string) []string {
 }
 
 func (r *DevWorkspaceRoutingReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.NonCachingClient == nil {
+		freshClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
+		if err != nil {
+			return err
+		}
+		r.NonCachingClient = freshClient
+	}
+
 	maxConcurrentReconciles, err := config.GetMaxConcurrentReconciles()
 	if err != nil {
 		return err
 	}
 
 	bld := ctrl.NewControllerManagedBy(mgr).
-		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: maxConcurrentReconciles,
+			UsePriorityQueue:        ptr.To(false),
+		}).
 		For(&controllerv1alpha1.DevWorkspaceRouting{}).
 		Owns(&corev1.Service{}).
 		Owns(&networkingv1.Ingress{})
 	if infrastructure.IsOpenShift() {
 		bld.Owns(&routeV1.Route{})
+	}
+	if infrastructure.IsGatewayAPIInstalled() {
+		bld.Owns(&gwapiv1.HTTPRoute{})
 	}
 	if r.SolverGetter == nil {
 		return NoSolversEnabled
